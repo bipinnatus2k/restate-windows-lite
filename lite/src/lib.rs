@@ -160,8 +160,10 @@ impl Restate {
             .use_random_ports(Some(opts.use_random_ports))
             .listen_mode(Some(if opts.enable_tcp {
                 ListenMode::All
-            } else {
+            } else if cfg!(unix) {
                 ListenMode::Unix
+            } else {
+                ListenMode::Tcp
             }))
             .build()
             .unwrap();
@@ -278,22 +280,59 @@ impl Restate {
     }
 
     pub async fn discover_deployment(&self, url: &str) -> Result<()> {
-        let admin_uds = self
-            .get_bound_addresses()
-            .iter()
-            .find_map(|address| {
-                if address.name == AdminPort::NAME && address.kind == AddressKind::Unix {
-                    Some(address.address.clone())
+        let admin_tcp = self.get_bound_addresses().iter().find_map(|address| {
+            if address.name == AdminPort::NAME && address.kind == AddressKind::Tcp {
+                let bind: std::net::SocketAddr = address.address.parse().ok()?;
+                let addr = if bind.ip().is_unspecified() {
+                    match bind.ip() {
+                        std::net::IpAddr::V4(_) => std::net::SocketAddr::new(
+                            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                            bind.port(),
+                        ),
+                        std::net::IpAddr::V6(_) => std::net::SocketAddr::new(
+                            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                            bind.port(),
+                        ),
+                    }
                 } else {
-                    None
-                }
-            })
-            .expect("admin is always set");
-        // register mock service
-        let client = reqwest::Client::builder().unix_socket(admin_uds).build()?;
+                    bind
+                };
+                Some(addr)
+            } else {
+                None
+            }
+        });
+
+        let (client, discovery_url) = if let Some(addr) = admin_tcp {
+            (
+                reqwest::Client::builder().build()?,
+                format!("http://{addr}/deployments"),
+            )
+        } else {
+            #[cfg(unix)]
+            {
+                let admin_uds = self
+                    .get_bound_addresses()
+                    .iter()
+                    .find_map(|address| {
+                        if address.name == AdminPort::NAME && address.kind == AddressKind::Unix {
+                            Some(address.address.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("admin is always set");
+                let client = reqwest::Client::builder().unix_socket(admin_uds).build()?;
+                (client, "http://local/deployments".to_owned())
+            }
+            #[cfg(not(unix))]
+            {
+                anyhow::bail!("admin is not bound on a TCP address; cannot discover deployment");
+            }
+        };
         let discovery_payload = serde_json::json!({"uri": url.to_owned()}).to_string();
         let discovery_result = client
-            .post("http://local/deployments")
+            .post(&discovery_url)
             .header(http::header::CONTENT_TYPE, "application/json")
             .body(discovery_payload)
             .send()

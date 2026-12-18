@@ -12,6 +12,7 @@ use futures::Stream;
 use http::Uri;
 use hyper_util::rt::TokioIo;
 use tokio::io;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio_stream::StreamExt;
 use tonic::codec::CompressionEncoding;
@@ -97,9 +98,16 @@ fn create_channel<P: ListenerPort + GrpcPort>(
         .map_err(|err| ConnectError::Transport(format!("cannot dial peer address: {err}")))?;
 
     let endpoint = match &address {
+        #[cfg(unix)]
         PeerNetAddress::Uds(_) => {
             // dummy endpoint required to specify an uds connector, it is not used anywhere
             Endpoint::try_from("http://127.0.0.1").expect("/ should be a valid Uri")
+        }
+        #[cfg(not(unix))]
+        PeerNetAddress::Uds(_) => {
+            return Err(ConnectError::Transport(
+                "unix domain sockets are not supported on this platform".to_owned(),
+            ));
         }
         PeerNetAddress::Http(uri) => Channel::builder(uri.clone()).executor(TaskCenterExecutor),
     };
@@ -138,6 +146,7 @@ fn create_channel<P: ListenerPort + GrpcPort>(
     };
 
     Ok(match address {
+        #[cfg(unix)]
         PeerNetAddress::Uds(uds_path) => {
             endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
                 let uds_path = uds_path.clone();
@@ -145,6 +154,12 @@ fn create_channel<P: ListenerPort + GrpcPort>(
                     Ok::<_, io::Error>(TokioIo::new(UnixStream::connect(uds_path).await?))
                 }
             }))
+        }
+        #[cfg(not(unix))]
+        PeerNetAddress::Uds(_) => {
+            return Err(ConnectError::Transport(
+                "unix domain sockets are not supported on this platform".to_owned(),
+            ));
         }
         PeerNetAddress::Http(uri) => {
             connect_tonic_endpoint(endpoint, &uri, DNSResolution::Gai, tls_config)

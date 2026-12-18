@@ -14,11 +14,16 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+#[cfg(unix)]
 use futures::future::OptionFuture;
 use itertools::Itertools;
 use listenfd::ListenFd;
 use tokio::io;
-use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
+#[cfg(not(unix))]
+type UnixStream = TcpStream;
 use tokio_util::either::Either;
 use tracing::{debug, info};
 
@@ -140,6 +145,19 @@ impl AddressBook {
                 self.bind_tcp(bind_address).await?;
             }
         }
+        #[cfg(not(unix))]
+        if listener_options.listen_mode().is_uds_enabled()
+            && !listener_options.listen_mode().is_tcp_enabled()
+        {
+            return Err(ListenError::Other(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!(
+                    "[{}] unix domain sockets are not supported on this platform",
+                    P::NAME
+                ),
+            )));
+        }
+        #[cfg(unix)]
         if listener_options.listen_mode().is_uds_enabled() {
             if P::IS_ANONYMOUS_UDS_ALLOWED
                 && let Some((listener, fd)) = next_unix_listener(listenfd)?
@@ -194,6 +212,7 @@ impl AddressBook {
         self.bind_tcp_listener::<P>(listener)
     }
 
+    #[cfg(unix)]
     fn bind_unix_listener<P: ListenerPort + 'static>(
         &mut self,
         listener: UnixListener,
@@ -211,6 +230,7 @@ impl AddressBook {
         Ok(())
     }
 
+    #[cfg(unix)]
     async fn bind_uds<P: ListenerPort + 'static>(
         &mut self,
         uds_path: &PathBuf,
@@ -259,11 +279,18 @@ impl AddressBook {
             .remove(&std::any::TypeId::of::<P>())
             .unwrap_or_default();
 
-        Listeners {
+        #[cfg(unix)]
+        let taken = Listeners {
             tcp_listener: listeners.tcp_listener.take(),
             unix_listener: listeners.unix_listener.take(),
             _phantom: std::marker::PhantomData,
-        }
+        };
+        #[cfg(not(unix))]
+        let taken = Listeners {
+            tcp_listener: listeners.tcp_listener.take(),
+            _phantom: std::marker::PhantomData,
+        };
+        taken
     }
 
     #[allow(dead_code)]
@@ -316,6 +343,7 @@ fn next_tcp_listener(listenfd: &mut ListenFd) -> Result<Option<(TcpListener, usi
     Ok(None)
 }
 
+#[cfg(unix)]
 fn next_unix_listener(
     listenfd: &mut ListenFd,
 ) -> Result<Option<(UnixListener, usize)>, ListenError> {
@@ -336,6 +364,7 @@ pub enum ListenerSocket {
         // bind address can be acquired from the listener
         listener: TcpListener,
     },
+    #[cfg(unix)]
     #[display("unix:{}", path.display())]
     Unix {
         // bind address and listener addresses are the same
@@ -348,12 +377,14 @@ impl ListenerSocket {
     pub fn into_tcp_listener(self) -> Result<TcpListener, std::io::Error> {
         match self {
             ListenerSocket::Tcp { listener, .. } => Ok(listener),
+            #[cfg(unix)]
             ListenerSocket::Unix { .. } => Err(std::io::Error::other(
                 "cannot convert a UnixListener to a TcpListener",
             )),
         }
     }
 
+    #[cfg(unix)]
     pub fn into_unix_listener(self) -> Result<UnixListener, std::io::Error> {
         match self {
             ListenerSocket::Tcp { .. } => Err(std::io::Error::other(
@@ -368,6 +399,7 @@ impl ListenerSocket {
             ListenerSocket::Tcp { listener, .. } => {
                 SocketAddress::Socket(listener.local_addr().unwrap())
             }
+            #[cfg(unix)]
             ListenerSocket::Unix { path, .. } => SocketAddress::Uds(path.clone()),
         }
     }
@@ -382,11 +414,13 @@ struct AddressesErased {
 #[derive(Default)]
 struct ListenersErased {
     tcp_listener: Option<TcpListener>,
+    #[cfg(unix)]
     unix_listener: Option<UnixListener>,
 }
 
 impl Drop for ListenersErased {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(listener) = self.unix_listener.take()
             && let Ok(addr) = listener.local_addr()
             && let Some(path) = addr.as_pathname()
@@ -416,11 +450,13 @@ impl<P: ListenerPort + 'static> Addresses<P> {
 #[derive(Default)]
 pub struct Listeners<P: ListenerPort> {
     tcp_listener: Option<TcpListener>,
+    #[cfg(unix)]
     unix_listener: Option<UnixListener>,
     _phantom: std::marker::PhantomData<P>,
 }
 
 impl<P: ListenerPort> Listeners<P> {
+    #[cfg(unix)]
     pub fn new_unix_listener(uds_path: PathBuf) -> Result<Self, anyhow::Error> {
         let unix_listener = UnixListener::bind(uds_path)?;
         Ok(Self {
@@ -433,6 +469,7 @@ impl<P: ListenerPort> Listeners<P> {
 
 impl<P: ListenerPort> Drop for Listeners<P> {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if let Some(listener) = self.unix_listener.take()
             && let Ok(addr) = listener.local_addr()
             && let Some(path) = addr.as_pathname()
@@ -452,10 +489,17 @@ impl<P: ListenerPort> Listeners<P> {
         self.tcp_listener.is_some()
     }
 
+    #[cfg(unix)]
     pub fn uds_enabled(&self) -> bool {
         self.unix_listener.is_some()
     }
 
+    #[cfg(not(unix))]
+    pub fn uds_enabled(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
     pub fn uds_address(&self) -> Option<PathBuf> {
         self.unix_listener.as_ref().map(|listener| {
             listener
@@ -465,6 +509,11 @@ impl<P: ListenerPort> Listeners<P> {
                 .expect("UDS path")
                 .to_path_buf()
         })
+    }
+
+    #[cfg(not(unix))]
+    pub fn uds_address(&self) -> Option<PathBuf> {
+        None
     }
 
     pub fn tcp_address(&self) -> Option<SocketAddr> {
@@ -488,6 +537,7 @@ impl<P: ListenerPort> Listeners<P> {
         }
     }
 
+    #[cfg(unix)]
     pub async fn try_accept(
         &mut self,
     ) -> Result<(Either<TcpStream, UnixStream>, SocketAddress), std::io::Error> {
@@ -512,6 +562,22 @@ impl<P: ListenerPort> Listeners<P> {
             else =>  {
                 panic!("No listeners are running")
             }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub async fn try_accept(
+        &mut self,
+    ) -> Result<(Either<TcpStream, UnixStream>, SocketAddress), std::io::Error> {
+        match self.tcp_listener.as_mut() {
+            Some(listener) => {
+                let (tcp_stream, tcp_addr) = listener.accept().await?;
+                if let Err(err) = tcp_stream.set_nodelay(true) {
+                    debug!(%err, "Failed to set TCP_NODELAY on accepted connection from {tcp_addr}");
+                }
+                Ok((Either::Left(tcp_stream), SocketAddress::Socket(tcp_addr)))
+            }
+            None => panic!("No listeners are running"),
         }
     }
 }

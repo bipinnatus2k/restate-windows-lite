@@ -18,6 +18,7 @@
 //! dials the same address on every retry and selects again only after observing a newer
 //! configuration. Nothing dials candidates in order or falls through on failure.
 
+#[cfg(unix)]
 use std::os::unix::net::SocketAddr as UnixSocketAddr;
 
 use crate::config::TlsMode;
@@ -65,7 +66,17 @@ pub fn select<'a, P: ListenerPort>(
 /// the decision.
 pub fn dialable<P: ListenerPort>(address: &AdvertisedAddress<P>, tls_mode: TlsMode) -> bool {
     match address.clone().into_address() {
-        Ok(PeerNetAddress::Uds(path)) => UnixSocketAddr::from_pathname(&path).is_ok(),
+        Ok(PeerNetAddress::Uds(path)) => {
+            #[cfg(unix)]
+            {
+                UnixSocketAddr::from_pathname(&path).is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                false
+            }
+        }
         Ok(peer) => match tls_mode {
             TlsMode::Off => !peer.is_tls(),
             TlsMode::Allow | TlsMode::Prefer => true,

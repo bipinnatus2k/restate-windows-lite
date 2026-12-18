@@ -22,7 +22,10 @@ use hyper_util::rt::TokioIo;
 use hyper_util::server::graceful::GracefulShutdown;
 use rustls::pki_types::ServerName;
 use tokio::io::{self, AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(not(unix))]
+type UnixStream = tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_util::either::Either;
 use tonic::transport::{Channel, Endpoint};
@@ -222,9 +225,26 @@ pub fn create_tonic_channel<
         }
     };
     let endpoint = match &address {
+        #[cfg(unix)]
         PeerNetAddress::Uds(_) => {
             // dummy endpoint required to specify an uds connector, it is not used anywhere
             Endpoint::try_from("http://127.0.0.1").expect("/ should be a valid Uri")
+        }
+        #[cfg(not(unix))]
+        PeerNetAddress::Uds(_) => {
+            let reason: Arc<str> =
+                "unix domain sockets are not supported on this platform".into();
+            return Endpoint::from_static("http://127.0.0.1").connect_with_connector_lazy(
+                tower::service_fn(move |_: Uri| {
+                    let reason = Arc::clone(&reason);
+                    async move {
+                        Err::<TokioIo<UnixStream>, _>(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            reason.to_string(),
+                        ))
+                    }
+                }),
+            );
         }
         PeerNetAddress::Http(uri) => Channel::builder(uri.clone()),
     };
@@ -237,6 +257,7 @@ pub fn create_tonic_channel<
     let tls_config = address.is_tls().then(TlsClientConfig::global).flatten();
 
     match address {
+        #[cfg(unix)]
         PeerNetAddress::Uds(uds_path) => {
             endpoint.connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
                 let uds_path = uds_path.clone();
@@ -245,6 +266,8 @@ pub fn create_tonic_channel<
                 }
             }))
         }
+        #[cfg(not(unix))]
+        PeerNetAddress::Uds(_) => unreachable!("returned early above"),
         PeerNetAddress::Http(uri) => {
             connect_tonic_endpoint(endpoint, &uri, dns_resolution, tls_config)
         }

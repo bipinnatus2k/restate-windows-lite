@@ -48,11 +48,9 @@ fn main() -> std::io::Result<()> {
         )
         .compile_protos(
             &[
-                Path::new("../../service-protocol/dev/restate/service/discovery.proto")
-                    .canonicalize()
-                    .unwrap(),
+                std::path::absolute(Path::new("../../service-protocol/dev/restate/service/discovery.proto")).unwrap(),
             ],
-            &[Path::new("../../service-protocol").canonicalize().unwrap()],
+            &[std::path::absolute(Path::new("../../service-protocol")).unwrap()],
         )?;
 
     // Common proto types for internal use

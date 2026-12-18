@@ -28,14 +28,10 @@ fn main() -> std::io::Result<()> {
         .protoc_arg("--experimental_allow_proto3_optional")
         .compile_protos(
             &[
-                Path::new("../../service-protocol/dev/restate/service/protocol.proto")
-                    .canonicalize()
-                    .unwrap(),
-                Path::new("../../service-protocol/dev/restate/service/legacy.proto")
-                    .canonicalize()
-                    .unwrap(),
+                std::path::absolute(Path::new("../../service-protocol/dev/restate/service/protocol.proto")).unwrap(),
+                std::path::absolute(Path::new("../../service-protocol/dev/restate/service/legacy.proto")).unwrap(),
             ],
-            &[Path::new("../../service-protocol").canonicalize().unwrap()],
+            &[std::path::absolute(Path::new("../../service-protocol")).unwrap()],
         )?;
 
     let mut parsed_content: serde_json::Value = serde_json::from_reader(
